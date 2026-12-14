@@ -1,0 +1,110 @@
+name: 云编译 U60 Pro (MU5250) OpenWrt 25.12.6 固件
+
+# 触发方式：
+#   1) workflow_dispatch —— 在 Actions 页面手动点 "Run workflow"
+#   2) push tag（如 v1.0）—— 自动编译并创建 Release
+on:
+  workflow_dispatch:
+    inputs:
+      base_url:
+        description: '安装脚本下载固件用的基础地址（如 GitHub Release 直链目录；留空则用脚本默认值）'
+        required: false
+        default: ''
+      jobs:
+        description: '编译并行数（GitHub 免费 runner 为 2 核，建议 2）'
+        required: false
+        default: '2'
+  push:
+    tags:
+      - 'v*'
+
+# 防止同一分支重复触发时相互抢占资源
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: 编译固件
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    permissions:
+      contents: write   # 创建 Release 需要写权限
+
+    steps:
+      - name: 检出源码
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: 释放磁盘空间（OpenWrt 全量编译需 30GB+）
+        uses: jlumbroso/free-disk-space@main
+        with:
+          tool-cache: true
+          android: true
+          dotnet: true
+          haskell: true
+          large-packages: true
+          docker-images: true
+          swap-storage: false
+
+      - name: 增加 Swap（2 核 7GB runner 编译大工程更稳）
+        run: |
+          sudo fallocate -l 6G /swapfile
+          sudo chmod 600 /swapfile
+          sudo mkswap /swapfile
+          sudo swapon /swapfile
+          free -h
+
+      - name: 查看磁盘与内存
+        run: |
+          echo "----- 磁盘 -----"; df -h
+          echo "----- 内存 -----"; free -h
+          echo "----- CPU -----"; nproc
+
+      - name: 安装编译依赖
+        run: |
+          sudo apt-get update
+          DEBIAN_FRONTEND=noninteractive sudo apt-get install -y \
+            build-essential clang flex bison g++ gawk gcc-multilib g++-multilib \
+            gettext git libncurses-dev libssl-dev python3 python3-setuptools \
+            python3-pyelftools rsync swig unzip zlib1g-dev file wget curl \
+            xz-utils pkg-config
+
+      - name: 全量编译固件
+        env:
+          JOBS: ${{ github.event.inputs.jobs || '2' }}
+          BASE_URL_ARG: ${{ github.event.inputs.base_url || '' }}
+        run: |
+          chmod +x ./scripts/build-from-source.sh
+          if [ -n "$BASE_URL_ARG" ]; then
+            ./scripts/build-from-source.sh --base-url "$BASE_URL_ARG"
+          else
+            ./scripts/build-from-source.sh
+          fi
+
+      - name: 校验产物
+        run: |
+          echo "----- dist 目录 -----"
+          ls -lh dist/
+          echo "----- SHA256 -----"
+          cat dist/*.sha256 2>/dev/null || true
+          # 关键产物存在性校验
+          test -f dist/u60-install.sh || { echo "缺少 u60-install.sh" >&2; exit 1; }
+          test -f dist/u60pro-openwrt-25.12.6-universal.tar.gz || { echo "缺少固件归档" >&2; exit 1; }
+          echo "产物校验通过"
+
+      - name: 上传固件到 Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: u60pro-openwrt-25.12.6-firmware
+          path: dist/*
+          retention-days: 90
+          if-no-files-found: error
+
+      - name: 创建 Release（push tag 触发时）
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          generate_release_notes: true
